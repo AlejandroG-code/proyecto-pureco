@@ -512,7 +512,136 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
-// 1. Crear un pedido y reiniciar todo el Estado a 1
+// Mutex ligero para serializar cambios en la cola de pedidos y Estado
+let queueLock = Promise.resolve();
+const withQueueLock = (fn) => {
+  const next = queueLock.then(fn, fn);
+  queueLock = next.catch(() => {});
+  return next;
+};
+
+// Registro en memoria de resultados finales de pedidos recientes (evita que al iniciar el siguiente pedido en cola, el usuario anterior pierda su estado final)
+const orderOutcomes = new Map();
+const recordOrderOutcome = (orderId, outcome) => {
+  if (!orderId) return;
+  orderOutcomes.set(Number(orderId), { ...outcome, finishedAt: Date.now() });
+  if (orderOutcomes.size > 200) {
+    const oldestKey = orderOutcomes.keys().next().value;
+    orderOutcomes.delete(oldestKey);
+  }
+};
+
+const getPendingQueue = async () => {
+  const [rows] = await pool.execute(
+    `SELECT ID_pedido, ID_categoria, fecha_hora, en_espera FROM \`${tables.pedido_historico}\` WHERE en_espera = 1 ORDER BY ID_pedido ASC`
+  );
+  return rows;
+};
+
+const setEstadoStations = async (almacen, banda, mitsubishi, lugarEntrega) => {
+  try {
+    await pool.execute(
+      `INSERT INTO \`${tables.estado}\` (\`${estadoCols.id}\`, \`${estadoCols.almacen}\`, \`${estadoCols.banda}\`, \`${estadoCols.mitsubishi}\`, \`${estadoCols.lugar_entrega}\`)
+       VALUES (1, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         \`${estadoCols.almacen}\` = VALUES(\`${estadoCols.almacen}\`),
+         \`${estadoCols.banda}\` = VALUES(\`${estadoCols.banda}\`),
+         \`${estadoCols.mitsubishi}\` = VALUES(\`${estadoCols.mitsubishi}\`),
+         \`${estadoCols.lugar_entrega}\` = VALUES(\`${estadoCols.lugar_entrega}\`)`,
+      [almacen, banda, mitsubishi, lugarEntrega]
+    );
+  } catch (estadoErr) {
+    console.warn(`Aviso al actualizar ${tables.estado}:`, estadoErr.message);
+  }
+
+  try {
+    await insertEstadoHistorico({ almacen, banda, mitsubishi, lugar_entrega: lugarEntrega }, 1);
+  } catch (histErr) {
+    console.warn(`Aviso al registrar ${tables.estado_historico}:`, histErr.message);
+  }
+};
+
+const finishActiveOrderAndPromoteNext = async (outcomeStatus, extra = {}) => {
+  const queue = await getPendingQueue();
+  if (queue.length === 0) {
+    if (outcomeStatus === 'canceled') {
+      await setEstadoStations(3, 3, 3, 3);
+    }
+    return { finishedOrder: null, promotedOrder: null };
+  }
+
+  const activeOrder = queue[0];
+  await pool.execute(
+    `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE ID_pedido = ?`,
+    [activeOrder.ID_pedido]
+  );
+  recordOrderOutcome(activeOrder.ID_pedido, { status: outcomeStatus, ...extra });
+
+  if (queue.length > 1) {
+    const nextOrder = queue[1];
+    // Promover automáticamente el siguiente pedido en cola reiniciando las estaciones a 1 (En Proceso)
+    await setEstadoStations(1, 1, 1, 1);
+    return { finishedOrder: activeOrder, promotedOrder: nextOrder };
+  }
+
+  if (outcomeStatus === 'canceled') {
+    await setEstadoStations(3, 3, 3, 3);
+  }
+
+  return { finishedOrder: activeOrder, promotedOrder: null };
+};
+
+const syncActiveOrderWithEstado = async () => {
+  const [rows] = await pool.execute(
+    `SELECT * FROM \`${tables.estado}\` ORDER BY \`${estadoCols.id}\` DESC LIMIT 1`
+  );
+  if (rows.length === 0) return null;
+
+  let est = formatEstadoRow(rows[0]);
+
+  // Si el estado cambió en la tabla Estado (ej. desde PLC/SCADA), registrar el nuevo snapshot en estado_historico
+  const currentKey = `${Number(est.almacen)}-${Number(est.banda)}-${Number(est.mitsubishi)}-${Number(est.lugar_entrega)}`;
+  if (lastLoggedEstadoKey !== null && lastLoggedEstadoKey !== currentKey) {
+    try {
+      await insertEstadoHistorico(est, est.ID_estado);
+    } catch (histErr) {
+      console.warn(`Aviso al registrar cambio en ${tables.estado_historico}:`, histErr.message);
+    }
+  } else if (lastLoggedEstadoKey === null) {
+    lastLoggedEstadoKey = currentKey;
+  }
+
+  const allDone =
+    Number(est.almacen) === 2 &&
+    Number(est.banda) === 2 &&
+    Number(est.mitsubishi) === 2 &&
+    Number(est.lugar_entrega) === 2;
+  const errorEntry = Object.entries({
+    almacen: Number(est.almacen),
+    banda: Number(est.banda),
+    mitsubishi: Number(est.mitsubishi),
+    lugar_entrega: Number(est.lugar_entrega)
+  }).find(([, v]) => v === 4);
+
+  if (allDone || errorEntry) {
+    const { promotedOrder } = await finishActiveOrderAndPromoteNext(
+      errorEntry ? 'error' : 'completed',
+      errorEntry ? { estacion: errorEntry[0] } : {}
+    );
+    if (promotedOrder) {
+      const [refreshedRows] = await pool.execute(
+        `SELECT * FROM \`${tables.estado}\` ORDER BY \`${estadoCols.id}\` DESC LIMIT 1`
+      );
+      if (refreshedRows.length > 0) {
+        est = formatEstadoRow(refreshedRows[0]);
+      }
+    }
+  }
+
+  return est;
+};
+
+// 1. Crear un pedido (si ya hay uno activo, se pone en cola de espera sin interrumpir el actual)
 app.post('/api/pedidos', async (req, res) => {
   const idCategoria = Number(req.body?.id_categoria);
   if (!idCategoria || Number.isNaN(idCategoria)) {
@@ -520,84 +649,144 @@ app.post('/api/pedidos', async (req, res) => {
   }
 
   try {
-    // Cerrar cualquier pedido anterior que hubiera quedado en espera
-    await pool.execute(
-      `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`
-    );
+    const payload = await withQueueLock(async () => {
+      // Primero sincronizar por si un pedido previo ya terminó o tuvo error en SQL
+      await syncActiveOrderWithEstado();
 
-    // Insertar nuevo pedido en espera
-    const [result] = await pool.execute(
-      `INSERT INTO \`${tables.pedido_historico}\` (ID_categoria, fecha_hora, en_espera) VALUES (?, NOW(), 1)`,
-      [idCategoria]
-    );
+      const currentQueue = await getPendingQueue();
+      const hasActiveOrder = currentQueue.length > 0;
 
-    // Reiniciar el estado de todas las estaciones a 1 cada vez que se hace un pedido nuevo
-    try {
-      await pool.execute(
-        `INSERT INTO \`${tables.estado}\` (\`${estadoCols.id}\`, \`${estadoCols.almacen}\`, \`${estadoCols.banda}\`, \`${estadoCols.mitsubishi}\`, \`${estadoCols.lugar_entrega}\`)
-         VALUES (1, 1, 1, 1, 1)
-         ON DUPLICATE KEY UPDATE
-           \`${estadoCols.almacen}\` = 1,
-           \`${estadoCols.banda}\` = 1,
-           \`${estadoCols.mitsubishi}\` = 1,
-           \`${estadoCols.lugar_entrega}\` = 1`
+      // Insertar nuevo pedido en pedido_historico con en_espera = 1
+      const [result] = await pool.execute(
+        `INSERT INTO \`${tables.pedido_historico}\` (ID_categoria, fecha_hora, en_espera) VALUES (?, NOW(), 1)`,
+        [idCategoria]
       );
-    } catch (estadoErr) {
-      console.warn(`Aviso al reiniciar ${tables.estado}:`, estadoErr.message);
-    }
+      const newOrderId = result.insertId;
 
-    try {
-      await insertEstadoHistorico({ almacen: 1, banda: 1, mitsubishi: 1, lugar_entrega: 1 }, 1);
-    } catch (histErr) {
-      console.warn(`Aviso al registrar ${tables.estado_historico}:`, histErr.message);
-    }
+      if (hasActiveOrder) {
+        return {
+          success: true,
+          id_pedido: newOrderId,
+          queued: true,
+          position: currentQueue.length,
+          message: 'Hay un pedido, te pondremos en espera'
+        };
+      }
 
-    res.json({ success: true, id_pedido: result.insertId });
+      // No había pedido activo: iniciar este inmediatamente reiniciando todas las estaciones a 1
+      await setEstadoStations(1, 1, 1, 1);
+
+      return {
+        success: true,
+        id_pedido: newOrderId,
+        queued: false,
+        position: 0
+      };
+    });
+
+    res.json(payload);
   } catch (error) {
     console.error('Error al crear pedido:', error);
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
+// 1b. Consultar estado en cola de un pedido específico
+app.get('/api/pedido/cola/:id', async (req, res) => {
+  const idPedido = Number(req.params.id);
+  if (!idPedido || Number.isNaN(idPedido)) {
+    return res.status(400).json({ success: false, error: 'ID de pedido inválido.' });
+  }
+
+  try {
+    const payload = await withQueueLock(async () => {
+      await syncActiveOrderWithEstado();
+      const queue = await getPendingQueue();
+      const idx = queue.findIndex((row) => Number(row.ID_pedido) === idPedido);
+
+      if (idx === 0) {
+        return {
+          success: true,
+          id_pedido: idPedido,
+          status: 'active',
+          queued: false,
+          position: 0,
+          total_en_cola: queue.length
+        };
+      }
+
+      if (idx > 0) {
+        return {
+          success: true,
+          id_pedido: idPedido,
+          status: 'waiting',
+          queued: true,
+          position: idx,
+          total_en_cola: queue.length
+        };
+      }
+
+      const outcome = orderOutcomes.get(idPedido);
+      return {
+        success: true,
+        id_pedido: idPedido,
+        status: outcome?.status || 'finished',
+        queued: false,
+        position: 0,
+        total_en_cola: queue.length
+      };
+    });
+
+    res.json(payload);
+  } catch (error) {
+    console.error('Error al consultar cola del pedido:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // 2. Obtener estado del pedido actual (para la vista de progreso y el heartbeat cada 2s)
 app.get('/api/estado', async (req, res) => {
+  const requestedOrderId = req.query?.id_pedido ? Number(req.query.id_pedido) : null;
+
   try {
-    const [rows] = await pool.execute(
-      `SELECT * FROM \`${tables.estado}\` ORDER BY \`${estadoCols.id}\` DESC LIMIT 1`
-    );
-    if (rows.length > 0) {
-      const est = formatEstadoRow(rows[0]);
-      const allDone =
-        Number(est.almacen) === 2 &&
-        Number(est.banda) === 2 &&
-        Number(est.mitsubishi) === 2 &&
-        Number(est.lugar_entrega) === 2;
-      const hasError = [est.almacen, est.banda, est.mitsubishi, est.lugar_entrega].some(
-        (v) => Number(v) === 4
-      );
+    const payload = await withQueueLock(async () => {
+      const est = await syncActiveOrderWithEstado();
 
-      if (allDone || hasError) {
-        await pool.execute(
-          `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`
-        );
-      }
-
-      // Si el estado cambió en la tabla Estado (ej. desde PLC/SCADA), registrar el nuevo snapshot en estado_historico
-      const currentKey = `${Number(est.almacen)}-${Number(est.banda)}-${Number(est.mitsubishi)}-${Number(est.lugar_entrega)}`;
-      if (lastLoggedEstadoKey !== null && lastLoggedEstadoKey !== currentKey) {
-        try {
-          await insertEstadoHistorico(est, est.ID_estado);
-        } catch (histErr) {
-          console.warn(`Aviso al registrar cambio en ${tables.estado_historico}:`, histErr.message);
+      if (requestedOrderId && orderOutcomes.has(requestedOrderId)) {
+        const outcome = orderOutcomes.get(requestedOrderId);
+        if (outcome.status === 'completed') {
+          return {
+            success: true,
+            estado: { ID_estado: 1, almacen: 2, banda: 2, mitsubishi: 2, lugar_entrega: 2 },
+            orderStatus: 'completed'
+          };
         }
-      } else if (lastLoggedEstadoKey === null) {
-        lastLoggedEstadoKey = currentKey;
+        if (outcome.status === 'error') {
+          return {
+            success: true,
+            estado: {
+              ID_estado: 1,
+              almacen: outcome.estacion === 'almacen' ? 4 : 1,
+              banda: outcome.estacion === 'banda' ? 4 : 1,
+              mitsubishi: outcome.estacion === 'mitsubishi' ? 4 : 1,
+              lugar_entrega: outcome.estacion === 'lugar_entrega' ? 4 : 1
+            },
+            orderStatus: 'error'
+          };
+        }
+        if (outcome.status === 'canceled') {
+          return {
+            success: true,
+            estado: { ID_estado: 1, almacen: 3, banda: 3, mitsubishi: 3, lugar_entrega: 3 },
+            orderStatus: 'canceled'
+          };
+        }
       }
 
-      res.json({ success: true, estado: est });
-    } else {
-      res.json({ success: true, estado: null });
-    }
+      return { success: true, estado: est };
+    });
+
+    res.json(payload);
   } catch (error) {
     console.error('Error al obtener estado:', error);
     res.status(500).json({ success: false, error: error.message });
@@ -636,65 +825,51 @@ const handleUpdateEstado = async (req, res) => {
   }
 
   try {
-    // Si viene solo un campo o varios, mantenemos los valores previos para los no especificados
-    const [currentRows] = await pool.execute(
-      `SELECT * FROM \`${tables.estado}\` WHERE \`${estadoCols.id}\` = 1`
-    );
-    const current = formatEstadoRow(currentRows[0]) || { almacen: 3, banda: 3, mitsubishi: 3, lugar_entrega: 3 };
-
-    const vals = {
-      almacen: almacen !== undefined ? Number(almacen) : Number(current.almacen ?? 3),
-      banda: banda !== undefined ? Number(banda) : Number(current.banda ?? 3),
-      mitsubishi: mitsubishi !== undefined ? Number(mitsubishi) : Number(current.mitsubishi ?? 3),
-      lugar_entrega: lugar_entrega !== undefined ? Number(lugar_entrega) : Number(current.lugar_entrega ?? 3)
-    };
-
-    await pool.execute(
-      `INSERT INTO \`${tables.estado}\` (\`${estadoCols.id}\`, \`${estadoCols.almacen}\`, \`${estadoCols.banda}\`, \`${estadoCols.mitsubishi}\`, \`${estadoCols.lugar_entrega}\`)
-       VALUES (1, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         \`${estadoCols.almacen}\` = VALUES(\`${estadoCols.almacen}\`),
-         \`${estadoCols.banda}\` = VALUES(\`${estadoCols.banda}\`),
-         \`${estadoCols.mitsubishi}\` = VALUES(\`${estadoCols.mitsubishi}\`),
-         \`${estadoCols.lugar_entrega}\` = VALUES(\`${estadoCols.lugar_entrega}\`)`,
-      [vals.almacen, vals.banda, vals.mitsubishi, vals.lugar_entrega]
-    );
-
-    // Registrar cambio completo (almacen, banda, mitsubishi, lugar_entrega/rampa) en estado_historico
-    await insertEstadoHistorico(vals, 1);
-
-    // Si alguna estación se puso en 4 (Error), guardar en la tabla alarmas y cancelar el pedido activo
-    const errorStations = Object.entries(vals)
-      .filter(([, v]) => v === 4)
-      .map(([k]) => k);
-
-    if (errorStations.length > 0) {
-      const desc = `Error en estación (${errorStations.join(', ')}) - Pedido cancelado`;
-      await pool.execute(
-        `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
-        [desc]
+    const payload = await withQueueLock(async () => {
+      // Si viene solo un campo o varios, mantenemos los valores previos para los no especificados
+      const [currentRows] = await pool.execute(
+        `SELECT * FROM \`${tables.estado}\` WHERE \`${estadoCols.id}\` = 1`
       );
-      await pool.execute(
-        `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`
-      );
-    }
+      const current = formatEstadoRow(currentRows[0]) || { almacen: 3, banda: 3, mitsubishi: 3, lugar_entrega: 3 };
 
-    // Si todas las etapas llegaron a 2 (Terminado), liberar en_espera del pedido actual
-    if (
-      vals.almacen === 2 &&
-      vals.banda === 2 &&
-      vals.mitsubishi === 2 &&
-      vals.lugar_entrega === 2
-    ) {
-      await pool.execute(
-        `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`
-      );
-    }
+      const vals = {
+        almacen: almacen !== undefined ? Number(almacen) : Number(current.almacen ?? 3),
+        banda: banda !== undefined ? Number(banda) : Number(current.banda ?? 3),
+        mitsubishi: mitsubishi !== undefined ? Number(mitsubishi) : Number(current.mitsubishi ?? 3),
+        lugar_entrega: lugar_entrega !== undefined ? Number(lugar_entrega) : Number(current.lugar_entrega ?? 3)
+      };
 
-    const [rows] = await pool.execute(
-      `SELECT * FROM \`${tables.estado}\` WHERE \`${estadoCols.id}\` = 1`
-    );
-    res.json({ success: true, estado: formatEstadoRow(rows[0]) });
+      await setEstadoStations(vals.almacen, vals.banda, vals.mitsubishi, vals.lugar_entrega);
+
+      // Si alguna estación se puso en 4 (Error), guardar en la tabla alarmas y cerrar solo el pedido activo (promoviendo el siguiente si existe)
+      const errorStations = Object.entries(vals)
+        .filter(([, v]) => v === 4)
+        .map(([k]) => k);
+
+      if (errorStations.length > 0) {
+        const desc = `Error en estación (${errorStations.join(', ')}) - Pedido cancelado`;
+        await pool.execute(
+          `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
+          [desc]
+        );
+        await finishActiveOrderAndPromoteNext('error', { estacion: errorStations[0] });
+      } else if (
+        vals.almacen === 2 &&
+        vals.banda === 2 &&
+        vals.mitsubishi === 2 &&
+        vals.lugar_entrega === 2
+      ) {
+        // Si todas las etapas llegaron a 2 (Terminado), cerrar el pedido activo y promover el siguiente en cola si existe
+        await finishActiveOrderAndPromoteNext('completed');
+      }
+
+      const [rows] = await pool.execute(
+        `SELECT * FROM \`${tables.estado}\` WHERE \`${estadoCols.id}\` = 1`
+      );
+      return { success: true, estado: formatEstadoRow(rows[0]) };
+    });
+
+    res.json(payload);
   } catch (error) {
     console.error('Error al actualizar estado:', error);
     res.status(500).json({ success: false, error: error.message });
@@ -706,24 +881,24 @@ app.post('/api/estado', handleUpdateEstado);
 
 // 2c. Cancelar pedido y registrar error en BD cuando el heartbeat detecta estado 4 desde SQL
 app.post('/api/pedido/error', async (req, res) => {
-  const { estacion } = req.body;
+  const { estacion, id_pedido } = req.body || {};
   try {
-    const desc = `Error detectado en ${estacion || 'proceso'} - Pedido cancelado`;
+    await withQueueLock(async () => {
+      const desc = `Error detectado en ${estacion || 'proceso'} - Pedido cancelado`;
+      const queue = await getPendingQueue();
 
-    // Verificar si ya se canceló el pedido actual para no duplicar alarmas si ya lo hizo PUT /api/estado
-    const [pedidosActivos] = await pool.execute(
-      `SELECT ID_pedido FROM \`${tables.pedido_historico}\` WHERE en_espera = 1 LIMIT 1`
-    );
-
-    if (pedidosActivos.length > 0) {
-      await pool.execute(
-        `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
-        [desc]
-      );
-      await pool.execute(
-        `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`
-      );
-    }
+      if (queue.length > 0) {
+        const activeId = Number(queue[0].ID_pedido);
+        // Solo cerrar si coincide con el pedido activo (o si no se envió id_pedido)
+        if (!id_pedido || Number(id_pedido) === activeId) {
+          await pool.execute(
+            `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
+            [desc]
+          );
+          await finishActiveOrderAndPromoteNext('error', { estacion: estacion || 'proceso' });
+        }
+      }
+    });
 
     res.json({ success: true });
   } catch (error) {
@@ -732,62 +907,60 @@ app.post('/api/pedido/error', async (req, res) => {
   }
 });
 
-// 2d. Cancelar pedido por inactividad (regresa todas las estaciones a 3 = En espera)
+// 2d. Cancelar pedido (si es un pedido en cola solo se quita de la cola; si es el activo se cancela y se promueve el siguiente o se pasa a 3)
 app.post('/api/pedido/cancelar', async (req, res) => {
-  const { motivo = 'Cancelado por inactividad' } = req.body || {};
+  const { motivo = 'Cancelado por inactividad', id_pedido } = req.body || {};
   try {
-    await pool.execute(
-      `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`
-    );
-    await pool.execute(
-      `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
-      [motivo]
-    );
-    await pool.execute(
-      `INSERT INTO \`${tables.estado}\` (\`${estadoCols.id}\`, \`${estadoCols.almacen}\`, \`${estadoCols.banda}\`, \`${estadoCols.mitsubishi}\`, \`${estadoCols.lugar_entrega}\`)
-       VALUES (1, 3, 3, 3, 3)
-       ON DUPLICATE KEY UPDATE
-         \`${estadoCols.almacen}\` = 3,
-         \`${estadoCols.banda}\` = 3,
-         \`${estadoCols.mitsubishi}\` = 3,
-         \`${estadoCols.lugar_entrega}\` = 3`
-    );
-    await insertEstadoHistorico({ almacen: 3, banda: 3, mitsubishi: 3, lugar_entrega: 3 }, 1);
+    await withQueueLock(async () => {
+      const queue = await getPendingQueue();
+      const targetId = id_pedido ? Number(id_pedido) : null;
+
+      if (targetId && queue.length > 0 && Number(queue[0].ID_pedido) !== targetId) {
+        // Es un pedido que estaba esperando en cola: retirarlo sin afectar el pedido activo
+        await pool.execute(
+          `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE ID_pedido = ?`,
+          [targetId]
+        );
+        recordOrderOutcome(targetId, { status: 'canceled' });
+        return;
+      }
+
+      if (targetId && queue.length === 0) {
+        recordOrderOutcome(targetId, { status: 'canceled' });
+        return;
+      }
+
+      await pool.execute(
+        `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
+        [motivo]
+      );
+      await finishActiveOrderAndPromoteNext('canceled');
+    });
+
     res.json({ success: true, message: 'Pedido cancelado correctamente' });
   } catch (error) {
-    console.error('Error al cancelar pedido por inactividad:', error);
+    console.error('Error al cancelar pedido:', error);
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// 3. Obtener estado de en_espera del ultimo pedido (para rechazo)
+// 3. Obtener estado de en_espera del ultimo pedido y tamaño de cola
 app.get('/api/pedido/ultimo', async (req, res) => {
   try {
-    // Si en la tabla Estado el pedido anterior ya terminó (todo en 2) o tuvo error (4), liberar en_espera antes de consultar
-    const [estRows] = await pool.execute(
-      `SELECT * FROM \`${tables.estado}\` ORDER BY \`${estadoCols.id}\` DESC LIMIT 1`
-    );
-    if (estRows.length > 0) {
-      const est = formatEstadoRow(estRows[0]);
-      const allDone =
-        Number(est.almacen) === 2 &&
-        Number(est.banda) === 2 &&
-        Number(est.mitsubishi) === 2 &&
-        Number(est.lugar_entrega) === 2;
-      const hasError = [est.almacen, est.banda, est.mitsubishi, est.lugar_entrega].some(
-        (v) => Number(v) === 4
+    const payload = await withQueueLock(async () => {
+      await syncActiveOrderWithEstado();
+      const queue = await getPendingQueue();
+      const [rows] = await pool.execute(
+        `SELECT * FROM \`${tables.pedido_historico}\` ORDER BY ID_pedido DESC LIMIT 1`
       );
-      if (allDone || hasError) {
-        await pool.execute(`UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE en_espera = 1`);
-      }
-    }
+      return {
+        success: true,
+        pedido: rows.length > 0 ? rows[0] : null,
+        activos_en_cola: queue.length
+      };
+    });
 
-    const [rows] = await pool.execute(`SELECT * FROM \`${tables.pedido_historico}\` ORDER BY ID_pedido DESC LIMIT 1`);
-    if (rows.length > 0) {
-      res.json({ success: true, pedido: rows[0] });
-    } else {
-      res.json({ success: true, pedido: null });
-    }
+    res.json(payload);
   } catch (error) {
     console.error('Error al obtener ultimo pedido:', error);
     res.status(500).json({ success: false, error: error.message });

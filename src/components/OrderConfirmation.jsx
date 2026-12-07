@@ -6,6 +6,7 @@ export default function OrderConfirmation() {
   const navigate = useNavigate()
   const isSuccess = location.state?.success ?? true
   const piece = location.state?.piece
+  const idPedido = location.state?.id_pedido || null
 
   return (
     <div className="flex flex-col items-center justify-between min-h-[calc(100vh-24px)] w-full max-w-sm mx-auto select-none">
@@ -70,7 +71,7 @@ export default function OrderConfirmation() {
       <div className="w-full flex justify-center px-2 mt-4">
         {isSuccess ? (
           <button 
-            onClick={() => navigate('/progress', { state: { piece } })}
+            onClick={() => navigate('/progress', { state: { piece, id_pedido: idPedido } })}
             className="bg-[#003b75] text-[#a6d1ff] font-extrabold py-3.5 px-8 rounded-full shadow-md hover:bg-[#004b93] hover:text-white w-full text-xl tracking-wide transition-all active:scale-95 flex items-center justify-center"
           >
             Ver estado del pedido

@@ -14,6 +14,7 @@ export default function OrderProgress() {
   const navigate = useNavigate()
   const location = useLocation()
   const piece = location.state?.piece
+  const idPedido = location.state?.id_pedido || null
   
   // Por defecto todo en SQL inicia en estado 1
   const [dbState, setDbState] = useState({
@@ -42,7 +43,7 @@ export default function OrderProgress() {
 
     let isMounted = true;
     const loadEstado = async () => {
-      const estado = await fetchEstado();
+      const estado = await fetchEstado(idPedido);
       if (!isMounted || !estado) return;
 
       const nextState = {
@@ -75,7 +76,7 @@ export default function OrderProgress() {
       if (errorEntry) {
         isMounted = false;
         if (audioRef.current) audioRef.current.pause();
-        await cancelOrderByError(errorEntry[0]);
+        await cancelOrderByError(errorEntry[0], idPedido);
         navigate('/confirmation', {
           replace: true,
           state: { success: false, isError: true, piece }
@@ -90,7 +91,7 @@ export default function OrderProgress() {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [navigate, piece]);
+  }, [navigate, piece, idPedido]);
 
   const STATION_ORDER = ['almacen', 'banda', 'mitsubishi', 'lugar_entrega'];
 
@@ -200,7 +201,7 @@ export default function OrderProgress() {
     if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
     if (audioRef.current) audioRef.current.pause();
-    await cancelOrderDueToInactivity();
+    await cancelOrderDueToInactivity(idPedido);
     navigate('/confirmation', {
       replace: true,
       state: { success: false, isCanceled: true, piece }

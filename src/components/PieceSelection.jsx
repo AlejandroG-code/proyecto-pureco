@@ -88,13 +88,25 @@ export default function PieceSelection() {
     setLoading(true);
     try {
       const result = await requestOrder(pendingPiece.id, pendingPiece.category, 1);
-      navigate('/confirmation', {
-        state: {
-          success: Boolean(result?.success),
-          errorMessage: result?.error || null,
-          piece: pendingPiece
-        }
-      });
+      if (result?.success && result?.queued) {
+        navigate('/waiting', {
+          state: {
+            id_pedido: result.id_pedido,
+            position: result.position || 1,
+            message: result.message || 'Hay un pedido, te pondremos en espera',
+            piece: pendingPiece
+          }
+        });
+      } else {
+        navigate('/confirmation', {
+          state: {
+            success: Boolean(result?.success),
+            errorMessage: result?.error || null,
+            id_pedido: result?.id_pedido || null,
+            piece: pendingPiece
+          }
+        });
+      }
     } catch (e) {
       navigate('/confirmation', {
         state: {

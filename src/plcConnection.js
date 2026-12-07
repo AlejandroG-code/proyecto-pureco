@@ -58,16 +58,35 @@ export const requestOrder = async (pieceId, category, quantity) => {
     if (!res.ok || !data.success) {
       return { success: false, error: data.error || 'No se pudo registrar el pedido en la base de datos.' };
     }
-    return { success: true, id_pedido: data.id_pedido };
+    return {
+      success: true,
+      id_pedido: data.id_pedido,
+      queued: Boolean(data.queued),
+      position: Number(data.position || 0),
+      message: data.message || null
+    };
   } catch (error) {
     console.error('Error enviando orden', error);
     return { success: false, error: 'No se pudo conectar con el servidor.' };
   }
 };
 
-export const fetchEstado = async () => {
+export const fetchQueueStatus = async (idPedido) => {
+  if (!idPedido) return null;
   try {
-    const res = await apiFetch('/estado');
+    const res = await apiFetch(`/pedido/cola/${idPedido}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.success ? data : null;
+  } catch {
+    return null;
+  }
+};
+
+export const fetchEstado = async (idPedido = null) => {
+  try {
+    const query = idPedido ? `?id_pedido=${encodeURIComponent(idPedido)}` : '';
+    const res = await apiFetch(`/estado${query}`);
     if (!res.ok) return null;
     const data = await res.json();
     return data.estado;
@@ -91,12 +110,12 @@ export const updateEstado = async (nuevoEstado) => {
   }
 };
 
-export const cancelOrderByError = async (estacion) => {
+export const cancelOrderByError = async (estacion, idPedido = null) => {
   try {
     await apiFetch('/pedido/error', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ estacion })
+      body: JSON.stringify({ estacion, id_pedido: idPedido })
     });
     return true;
   } catch (error) {
@@ -105,16 +124,37 @@ export const cancelOrderByError = async (estacion) => {
   }
 };
 
-export const cancelOrderDueToInactivity = async () => {
+export const cancelOrderDueToInactivity = async (idPedido = null) => {
   try {
     await apiFetch('/pedido/cancelar', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ motivo: 'Cancelado por inactividad (30s sin respuesta)' })
+      body: JSON.stringify({
+        id_pedido: idPedido,
+        motivo: 'Cancelado por inactividad (30s sin respuesta)'
+      })
     });
     return true;
   } catch (error) {
     console.error('Error al cancelar pedido por inactividad:', error);
+    return false;
+  }
+};
+
+export const cancelQueuedOrder = async (idPedido) => {
+  if (!idPedido) return true;
+  try {
+    await apiFetch('/pedido/cancelar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id_pedido: idPedido,
+        motivo: 'Cancelado por el usuario mientras estaba en espera'
+      })
+    });
+    return true;
+  } catch (error) {
+    console.error('Error al cancelar pedido en espera:', error);
     return false;
   }
 };
