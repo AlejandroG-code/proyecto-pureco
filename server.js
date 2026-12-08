@@ -70,6 +70,14 @@ const estadoHistoricoCols = {
   fecha_hora: 'fecha_hora'
 };
 
+// Mapa de nombres reales de columnas de la tabla pedido_historico (soporta "pendiente" o "en_espera")
+const pedidoHistoricoCols = {
+  id: 'ID_pedido',
+  id_categoria: 'ID_categoria',
+  fecha_hora: 'fecha_hora',
+  pendiente: 'en_espera'
+};
+
 let lastLoggedEstadoKey = null;
 
 const normalizeName = (name) =>
@@ -184,6 +192,24 @@ const refreshEstadoHistoricoColumns = async () => {
   );
 
   console.log(`Columnas detectadas en "${tables.estado_historico}":`, estadoHistoricoCols);
+};
+
+const refreshPedidoHistoricoColumns = async () => {
+  const [colsResult] = await pool.query(`SHOW COLUMNS FROM \`${tables.pedido_historico}\``);
+  const colNames = colsResult.map((c) => c.Field);
+
+  const findCol = (candidates) => {
+    const norm = candidates.map(normalizeName);
+    return colNames.find((c) => norm.includes(normalizeName(c))) || null;
+  };
+
+  pedidoHistoricoCols.id = findCol(['ID_pedido', 'id_pedido', 'id']) || colNames[0] || 'ID_pedido';
+  pedidoHistoricoCols.id_categoria = findCol(['ID_categoria', 'id_categoria', 'categoria']) || 'ID_categoria';
+  pedidoHistoricoCols.fecha_hora = findCol(['fecha_hora', 'fecha', 'timestamp', 'created_at']) || 'fecha_hora';
+  pedidoHistoricoCols.pendiente =
+    findCol(['pendiente', 'en_espera', 'espera', 'activo']) || 'en_espera';
+
+  console.log(`Columnas detectadas en "${tables.pedido_historico}":`, pedidoHistoricoCols);
 };
 
 const insertEstadoHistorico = async (vals, idEstado = 1) => {
@@ -322,10 +348,11 @@ const initDatabase = async () => {
         `);
       }
 
-      // 4. Actualizar mapa final de nombres reales de tablas y columnas de Estado / estado_historico
+      // 4. Actualizar mapa final de nombres reales de tablas y columnas de Estado / estado_historico / pedido_historico
       await refreshTableNames();
       await refreshEstadoColumns();
       await refreshEstadoHistoricoColumns();
+      await refreshPedidoHistoricoColumns();
 
       // 5. Insertar datos iniciales solo si faltan (sin pedido activo -> todas las estaciones en 3 = En espera)
       try {
@@ -533,7 +560,7 @@ const recordOrderOutcome = (orderId, outcome) => {
 
 const getPendingQueue = async () => {
   const [rows] = await pool.execute(
-    `SELECT ID_pedido, ID_categoria, fecha_hora, en_espera FROM \`${tables.pedido_historico}\` WHERE en_espera = 1 ORDER BY ID_pedido ASC`
+    `SELECT \`${pedidoHistoricoCols.id}\` AS ID_pedido, \`${pedidoHistoricoCols.id_categoria}\` AS ID_categoria, \`${pedidoHistoricoCols.fecha_hora}\` AS fecha_hora, \`${pedidoHistoricoCols.pendiente}\` AS pendiente FROM \`${tables.pedido_historico}\` WHERE \`${pedidoHistoricoCols.pendiente}\` = 1 ORDER BY \`${pedidoHistoricoCols.id}\` ASC`
   );
   return rows;
 };
@@ -572,16 +599,10 @@ const finishActiveOrderAndPromoteNext = async (outcomeStatus, extra = {}) => {
 
   const activeOrder = queue[0];
   await pool.execute(
-    `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE ID_pedido = ?`,
-    [activeOrder.ID_pedido]
+    `UPDATE \`${tables.pedido_historico}\` SET \`${pedidoHistoricoCols.pendiente}\` = 0 WHERE \`${pedidoHistoricoCols.pendiente}\` = 1`
   );
-  recordOrderOutcome(activeOrder.ID_pedido, { status: outcomeStatus, ...extra });
-
-  if (queue.length > 1) {
-    const nextOrder = queue[1];
-    // Promover automáticamente el siguiente pedido en cola reiniciando las estaciones a 1 (En Proceso)
-    await setEstadoStations(1, 1, 1, 1);
-    return { finishedOrder: activeOrder, promotedOrder: nextOrder };
+  for (const order of queue) {
+    recordOrderOutcome(order.ID_pedido, { status: outcomeStatus, ...extra });
   }
 
   if (outcomeStatus === 'canceled') {
@@ -641,7 +662,7 @@ const syncActiveOrderWithEstado = async () => {
   return est;
 };
 
-// 1. Crear un pedido (si ya hay uno activo, se pone en cola de espera sin interrumpir el actual)
+// 1. Crear un pedido (si ya hay pedidos pendientes con en_espera = 1, rechazar con error)
 app.post('/api/pedidos', async (req, res) => {
   const idCategoria = Number(req.body?.id_categoria);
   if (!idCategoria || Number.isNaN(idCategoria)) {
@@ -653,38 +674,38 @@ app.post('/api/pedidos', async (req, res) => {
       // Primero sincronizar por si un pedido previo ya terminó o tuvo error en SQL
       await syncActiveOrderWithEstado();
 
-      const currentQueue = await getPendingQueue();
-      const hasActiveOrder = currentQueue.length > 0;
+      const pendingOrders = await getPendingQueue();
+      if (pendingOrders.length > 0) {
+        return {
+          statusCode: 409,
+          body: {
+            success: false,
+            busy: true,
+            error: 'Ya hay un pedido pendiente en proceso. Espera a que termine para hacer otro pedido.'
+          }
+        };
+      }
 
-      // Insertar nuevo pedido en pedido_historico con en_espera = 1
+      // Insertar nuevo pedido en pedido_historico con pendiente/en_espera = 1
       const [result] = await pool.execute(
-        `INSERT INTO \`${tables.pedido_historico}\` (ID_categoria, fecha_hora, en_espera) VALUES (?, NOW(), 1)`,
+        `INSERT INTO \`${tables.pedido_historico}\` (\`${pedidoHistoricoCols.id_categoria}\`, \`${pedidoHistoricoCols.fecha_hora}\`, \`${pedidoHistoricoCols.pendiente}\`) VALUES (?, NOW(), 1)`,
         [idCategoria]
       );
       const newOrderId = result.insertId;
-
-      if (hasActiveOrder) {
-        return {
-          success: true,
-          id_pedido: newOrderId,
-          queued: true,
-          position: currentQueue.length,
-          message: 'Hay un pedido, te pondremos en espera'
-        };
-      }
 
       // No había pedido activo: iniciar este inmediatamente reiniciando todas las estaciones a 1
       await setEstadoStations(1, 1, 1, 1);
 
       return {
-        success: true,
-        id_pedido: newOrderId,
-        queued: false,
-        position: 0
+        statusCode: 200,
+        body: {
+          success: true,
+          id_pedido: newOrderId
+        }
       };
     });
 
-    res.json(payload);
+    res.status(payload.statusCode).json(payload.body);
   } catch (error) {
     console.error('Error al crear pedido:', error);
     res.status(500).json({ success: false, error: error.message });
@@ -907,34 +928,36 @@ app.post('/api/pedido/error', async (req, res) => {
   }
 });
 
-// 2d. Cancelar pedido (si es un pedido en cola solo se quita de la cola; si es el activo se cancela y se promueve el siguiente o se pasa a 3)
+// 2d. Cancelar pedido activo: cambia pendiente/en_espera de 1 a 0 en pedido_historico y reinicia Estado a 3 (En espera)
 app.post('/api/pedido/cancelar', async (req, res) => {
   const { motivo = 'Cancelado por inactividad', id_pedido } = req.body || {};
   try {
     await withQueueLock(async () => {
-      const queue = await getPendingQueue();
       const targetId = id_pedido ? Number(id_pedido) : null;
 
-      if (targetId && queue.length > 0 && Number(queue[0].ID_pedido) !== targetId) {
-        // Es un pedido que estaba esperando en cola: retirarlo sin afectar el pedido activo
+      if (targetId && !Number.isNaN(targetId)) {
         await pool.execute(
-          `UPDATE \`${tables.pedido_historico}\` SET en_espera = 0 WHERE ID_pedido = ?`,
+          `UPDATE \`${tables.pedido_historico}\` SET \`${pedidoHistoricoCols.pendiente}\` = 0 WHERE \`${pedidoHistoricoCols.id}\` = ?`,
           [targetId]
         );
         recordOrderOutcome(targetId, { status: 'canceled' });
-        return;
       }
 
-      if (targetId && queue.length === 0) {
-        recordOrderOutcome(targetId, { status: 'canceled' });
-        return;
+      const pendingOrders = await getPendingQueue();
+      if (pendingOrders.length > 0) {
+        await pool.execute(
+          `UPDATE \`${tables.pedido_historico}\` SET \`${pedidoHistoricoCols.pendiente}\` = 0 WHERE \`${pedidoHistoricoCols.pendiente}\` = 1`
+        );
+        for (const order of pendingOrders) {
+          recordOrderOutcome(order.ID_pedido, { status: 'canceled' });
+        }
       }
 
       await pool.execute(
         `INSERT INTO \`${tables.alarmas}\` (ID_estado, fecha_hora, descripcion) VALUES (1, NOW(), ?)`,
         [motivo]
       );
-      await finishActiveOrderAndPromoteNext('canceled');
+      await setEstadoStations(3, 3, 3, 3);
     });
 
     res.json({ success: true, message: 'Pedido cancelado correctamente' });
@@ -944,14 +967,14 @@ app.post('/api/pedido/cancelar', async (req, res) => {
   }
 });
 
-// 3. Obtener estado de en_espera del ultimo pedido y tamaño de cola
+// 3. Obtener estado de pendiente/en_espera del ultimo pedido
 app.get('/api/pedido/ultimo', async (req, res) => {
   try {
     const payload = await withQueueLock(async () => {
       await syncActiveOrderWithEstado();
       const queue = await getPendingQueue();
       const [rows] = await pool.execute(
-        `SELECT * FROM \`${tables.pedido_historico}\` ORDER BY ID_pedido DESC LIMIT 1`
+        `SELECT * FROM \`${tables.pedido_historico}\` ORDER BY \`${pedidoHistoricoCols.id}\` DESC LIMIT 1`
       );
       return {
         success: true,

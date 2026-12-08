@@ -1,8 +1,7 @@
 import React from 'react'
-import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import PieceSelection from './components/PieceSelection'
 import OrderConfirmation from './components/OrderConfirmation'
-import OrderWaiting from './components/OrderWaiting'
 import OrderProgress from './components/OrderProgress'
 import OrderDelivered from './components/OrderDelivered'
 import ManualStateControl from './components/ManualStateControl'
@@ -11,8 +10,7 @@ function AppLayout() {
   const location = useLocation()
   const isCustomHeaderPage =
     location.pathname === '/progress' ||
-    location.pathname === '/confirmation' ||
-    location.pathname === '/waiting'
+    location.pathname === '/confirmation'
 
   return (
     <div className="app-container overflow-y-auto overflow-x-hidden min-h-screen bg-[#d8ecff]">
@@ -27,7 +25,7 @@ function AppLayout() {
       <div className={`${isCustomHeaderPage ? 'p-3' : 'p-4'} flex-grow flex flex-col relative`}>
         <Routes>
           <Route path="/" element={<PieceSelection />} />
-          <Route path="/waiting" element={<OrderWaiting />} />
+          <Route path="/waiting" element={<Navigate to="/" replace />} />
           <Route path="/confirmation" element={<OrderConfirmation />} />
           <Route path="/progress" element={<OrderProgress />} />
           <Route path="/delivered" element={<OrderDelivered />} />

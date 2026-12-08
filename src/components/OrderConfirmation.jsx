@@ -1,12 +1,31 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 
 export default function OrderConfirmation() {
   const location = useLocation()
   const navigate = useNavigate()
   const isSuccess = location.state?.success ?? true
+  const isBusy = Boolean(location.state?.isBusy)
   const piece = location.state?.piece
   const idPedido = location.state?.id_pedido || null
+  const [secondsLeft, setSecondsLeft] = useState(4)
+
+  useEffect(() => {
+    if (isSuccess || !isBusy) return
+
+    const countdownInterval = setInterval(() => {
+      setSecondsLeft((prev) => (prev > 1 ? prev - 1 : 0))
+    }, 1000)
+
+    const redirectTimer = setTimeout(() => {
+      navigate('/', { replace: true })
+    }, 4000)
+
+    return () => {
+      clearInterval(countdownInterval)
+      clearTimeout(redirectTimer)
+    }
+  }, [isSuccess, isBusy, navigate])
 
   return (
     <div className="flex flex-col items-center justify-between min-h-[calc(100vh-24px)] w-full max-w-sm mx-auto select-none">
@@ -57,13 +76,20 @@ export default function OrderConfirmation() {
           <h3 className="text-[25px] font-extrabold text-[#003b75] mb-3 text-center px-4 leading-tight">
             {location.state?.isCanceled
               ? 'Sesión expirada'
-              : (location.state?.errorMessage ? 'Error al procesar el pedido' : 'No eres tú, somos nosotros')}
+              : (isBusy
+                ? 'Hay un pedido pendiente'
+                : (location.state?.errorMessage ? 'Error al procesar el pedido' : 'No eres tú, somos nosotros'))}
           </h3>
           <p className="text-[15px] font-extrabold text-[#003b75] text-center px-6 leading-snug">
             {location.state?.isCanceled
               ? 'El pedido fue cancelado automáticamente tras 30 segundos de inactividad.'
               : (location.state?.errorMessage || 'Tenemos una pieza en proceso. Espera tu turno para pedir tu pieza')}
           </p>
+          {isBusy && (
+            <p className="text-sm font-bold text-[#003b75]/75 text-center px-6 mt-3">
+              Regresando al inicio en {secondsLeft}s...
+            </p>
+          )}
         </div>
       )}
 
@@ -78,7 +104,7 @@ export default function OrderConfirmation() {
           </button>
         ) : (
           <button 
-            onClick={() => navigate('/')}
+            onClick={() => navigate('/', { replace: true })}
             className="bg-[#003b75] text-[#a6d1ff] font-extrabold py-3.5 px-8 rounded-full shadow-md hover:bg-[#004b93] hover:text-white w-full text-xl tracking-wide transition-all active:scale-95"
           >
             Volver a pedidos

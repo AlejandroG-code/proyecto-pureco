@@ -56,30 +56,19 @@ export const requestOrder = async (pieceId, category, quantity) => {
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      return { success: false, error: data.error || 'No se pudo registrar el pedido en la base de datos.' };
+      return {
+        success: false,
+        busy: Boolean(data.busy),
+        error: data.error || 'No se pudo registrar el pedido en la base de datos.'
+      };
     }
     return {
       success: true,
-      id_pedido: data.id_pedido,
-      queued: Boolean(data.queued),
-      position: Number(data.position || 0),
-      message: data.message || null
+      id_pedido: data.id_pedido
     };
   } catch (error) {
     console.error('Error enviando orden', error);
     return { success: false, error: 'No se pudo conectar con el servidor.' };
-  }
-};
-
-export const fetchQueueStatus = async (idPedido) => {
-  if (!idPedido) return null;
-  try {
-    const res = await apiFetch(`/pedido/cola/${idPedido}`);
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data.success ? data : null;
-  } catch {
-    return null;
   }
 };
 
@@ -137,24 +126,6 @@ export const cancelOrderDueToInactivity = async (idPedido = null) => {
     return true;
   } catch (error) {
     console.error('Error al cancelar pedido por inactividad:', error);
-    return false;
-  }
-};
-
-export const cancelQueuedOrder = async (idPedido) => {
-  if (!idPedido) return true;
-  try {
-    await apiFetch('/pedido/cancelar', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id_pedido: idPedido,
-        motivo: 'Cancelado por el usuario mientras estaba en espera'
-      })
-    });
-    return true;
-  } catch (error) {
-    console.error('Error al cancelar pedido en espera:', error);
     return false;
   }
 };
