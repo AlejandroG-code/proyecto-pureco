@@ -72,13 +72,18 @@ export const requestOrder = async (pieceId, category, quantity) => {
   }
 };
 
-export const fetchEstado = async (idPedido = null) => {
+export const fetchEstado = async () => {
   try {
-    const query = idPedido ? `?id_pedido=${encodeURIComponent(idPedido)}` : '';
-    const res = await apiFetch(`/estado${query}`);
+    const res = await apiFetch('/estado', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache'
+      }
+    });
     if (!res.ok) return null;
     const data = await res.json();
-    return data.estado;
+    return data.estado ?? null;
   } catch {
     return null;
   }

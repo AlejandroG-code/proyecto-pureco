@@ -16,18 +16,13 @@ export default function OrderProgress() {
   const piece = location.state?.piece
   const idPedido = location.state?.id_pedido || null
   
-  // Por defecto todo en SQL inicia en estado 1
-  const [dbState, setDbState] = useState({
-    almacen: 1,
-    banda: 1,
-    mitsubishi: 1,
-    lugar_entrega: 1
-  })
+  // Estado leído directamente desde la base de datos vía GET /api/estado
+  const [dbState, setDbState] = useState(null)
 
   // Música de elevador
   const audioRef = useRef(null)
 
-  // Heartbeat cada 2 segundos leyendo el estado actual desde SQL
+  // Heartbeat cada 2 segundos leyendo el estado actual desde SQL vía GET
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.volume = 0.5;
@@ -36,14 +31,14 @@ export default function OrderProgress() {
 
     let isMounted = true;
     const loadEstado = async () => {
-      const estado = await fetchEstado(idPedido);
+      const estado = await fetchEstado();
       if (!isMounted || !estado) return;
 
       const nextState = {
-        almacen: Number(estado.almacen ?? 1),
-        banda: Number(estado.banda ?? 1),
-        mitsubishi: Number(estado.mitsubishi ?? 1),
-        lugar_entrega: Number(estado.lugar_entrega ?? 1)
+        almacen: Number(estado.almacen ?? 3),
+        banda: Number(estado.banda ?? 3),
+        mitsubishi: Number(estado.mitsubishi ?? 3),
+        lugar_entrega: Number(estado.lugar_entrega ?? 3)
       };
 
       setDbState(nextState);
@@ -73,6 +68,8 @@ export default function OrderProgress() {
   const STATION_ORDER = ['almacen', 'banda', 'mitsubishi', 'lugar_entrega'];
 
   const getStatus = (nodeId) => {
+    if (!dbState) return 3;
+
     if (nodeId === 'fin') {
       const allCompleted = STATION_ORDER.every(field => Number(dbState[field]) === 2);
       return allCompleted ? 2 : 3;
@@ -82,7 +79,7 @@ export default function OrderProgress() {
     if (!node) return 3;
 
     const field = node.dbField;
-    const rawStatus = dbState[field] !== undefined ? Number(dbState[field]) : 1;
+    const rawStatus = dbState[field] !== undefined ? Number(dbState[field]) : 3;
 
     // Si se asigna manualmente 0 (Desenergizado) o 4 (Error), mostrarlo de inmediato
     if (rawStatus === 0 || rawStatus === 4) {

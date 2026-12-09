@@ -765,49 +765,18 @@ app.get('/api/pedido/cola/:id', async (req, res) => {
   }
 });
 
-// 2. Obtener estado del pedido actual (para la vista de progreso y el heartbeat cada 2s)
+// 2. Obtener estado actual directamente desde la tabla Estado en la base de datos (lectura pura GET)
 app.get('/api/estado', async (req, res) => {
-  const requestedOrderId = req.query?.id_pedido ? Number(req.query.id_pedido) : null;
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.set('Pragma', 'no-cache');
+  res.set('Expires', '0');
 
   try {
-    const payload = await withQueueLock(async () => {
-      const est = await syncActiveOrderWithEstado();
-
-      if (requestedOrderId && orderOutcomes.has(requestedOrderId)) {
-        const outcome = orderOutcomes.get(requestedOrderId);
-        if (outcome.status === 'completed') {
-          return {
-            success: true,
-            estado: { ID_estado: 1, almacen: 2, banda: 2, mitsubishi: 2, lugar_entrega: 2 },
-            orderStatus: 'completed'
-          };
-        }
-        if (outcome.status === 'error') {
-          return {
-            success: true,
-            estado: {
-              ID_estado: 1,
-              almacen: outcome.estacion === 'almacen' ? 4 : 1,
-              banda: outcome.estacion === 'banda' ? 4 : 1,
-              mitsubishi: outcome.estacion === 'mitsubishi' ? 4 : 1,
-              lugar_entrega: outcome.estacion === 'lugar_entrega' ? 4 : 1
-            },
-            orderStatus: 'error'
-          };
-        }
-        if (outcome.status === 'canceled') {
-          return {
-            success: true,
-            estado: { ID_estado: 1, almacen: 3, banda: 3, mitsubishi: 3, lugar_entrega: 3 },
-            orderStatus: 'canceled'
-          };
-        }
-      }
-
-      return { success: true, estado: est };
-    });
-
-    res.json(payload);
+    const [rows] = await pool.execute(
+      `SELECT * FROM \`${tables.estado}\` ORDER BY \`${estadoCols.id}\` DESC LIMIT 1`
+    );
+    const est = rows.length > 0 ? formatEstadoRow(rows[0]) : null;
+    res.json({ success: true, estado: est });
   } catch (error) {
     console.error('Error al obtener estado:', error);
     res.status(500).json({ success: false, error: error.message });
